@@ -5,7 +5,7 @@ Description -
 		•	Inicios TARV (do período que se pretende extrair a lista),
 		•	Reinicios (do período que se pretende extrair a lista),
 		•	Grávidas
-		•	Falências- 2 CVs consecutivas acima de 1000; Ficha LAB
+		•	Falências- 2 CVs consecutivas acima de 1000; Ficha Clinica
 		•	Ter iniciado TB ou estar em tratamento TB no periodo( Ficha clinica)
 		*   Incluir como variável
 		•	último Resultado do CD4 abaixo de 200;
@@ -48,6 +48,35 @@ Modification Reason:
 	•	a diferença entre as datas seja de pelo menos 90 dias
 	•	add data de consulta de apss
 
+
+Modified  By -  Pedido de Anisio e Vanda
+Modification Date - 18/08/2026
+Modification Reason: ( Pedido de Anisio e Vanda)
+   •  Remover FR & LAB como fonte de CV  &. CD4 na DAH
+   •  Alterar o Criterio de Incluzao de novo inicio para inscrição
+
+Revisao:   Codex / Agnaldo Samuel
+Change Date: 07/10/2026
+- Inclusao simultanea de inscritos e inicios TARV, preservando os restantes criterios da coorte activa
+- Separacao das datas globais de inscricao e inicio TARV, com agregacao dos criterios aplicaveis por paciente
+
+Revisao:   Codex / Agnaldo Samuel
+Change Date: 13/10/2026
+- Remocao das CTEs para compatibilidade com o executor SQL do OpenMRS
+- Separacao dos criterios INSCRITO e INICIO_TARV, com prioridade para o inicio TARV ocorrido no periodo
+
+Revisao:   Codex / Agnaldo Samuel
+Change Date: 23/11/2026
+- Proveniencia e data de chegada por estado do programa ou Ficha Resumo, com inscricao local documentada
+- Apresentacao simultanea de inscricao e inicio TARV no periodo, com as duas datas
+- Ultima CV independente da elegibilidade por falencia e exclusao desse criterio por rastreio nos ultimos seis meses
+- Selecao deterministica de CV e CD4 ate ao fim do periodo, com datas no formato dia/mes/ano
+
+Revisao:   Agnaldo Samuel
+Change Date: 03/12/2026
+- Inclusao de CD4 da Ficha de Laboratorio (13), e-Lab (51) e Ficha DAH (90), alem da Ficha Clinica (6, 9)
+- Inclusao do conceito 5497 para CD4 absoluto na Ficha de Laboratorio
+- Validacao de 10 cenarios de CD4 em MySQL 5.6 e 8.4. Em Agosto de 2026, 8 pacientes ganharam CD4 nas tres bases testadas
 */
 
 SELECT *
@@ -60,29 +89,74 @@ FROM
 			DATE_FORMAT(p.birthdate,'%d/%m/%Y') AS birthdate ,
             ROUND(DATEDIFF(:endDate,p.birthdate)/365) idade_actual,
 
-           CASE
-            WHEN inicio_real.data_inicio BETWEEN :startDate AND :endDate THEN 'INICIO_TARV'
-            WHEN permanencia.estado_permanencia = 'REINICIO' AND permanencia.data_consulta BETWEEN :startDate AND :endDate THEN 'REINICIO_TARV'
-            WHEN gravida_real.data_gravida IS NOT NULL AND data_gravida BETWEEN :startDate AND :endDate THEN 'GRAVIDA'
-              WHEN falencia_cv.ult_cv_elevada = 1
-             AND falencia_cv.penul_cv_elevada = 1
-             AND falencia_cv.data_ult_cv IS NOT NULL
-             AND falencia_cv.data_penul_cv IS NOT NULL
-             AND DATEDIFF(falencia_cv.data_ult_cv, falencia_cv.data_penul_cv) >= 90
-            THEN 'FALENCIA_TERAPEUTICA'
-            WHEN marcado_tb.tratamento_tb = 'INICIO' AND data_marcado_tb BETWEEN :startDate AND :endDate THEN 'INICIO_TB'
-          END AS criterio_inclusao,
+            CONCAT_WS(', ',
+                IF(inicio_real.data_inscricao >= :startDate
+                   AND inicio_real.data_inscricao < DATE_ADD(:endDate, INTERVAL 1 DAY), 'Inscrito', NULL),
+                IF(inicio_real.data_inicio_tarv >= :startDate
+                   AND inicio_real.data_inicio_tarv < DATE_ADD(:endDate, INTERVAL 1 DAY), 'Início TARV', NULL),
+                IF(inicio_real.coorte_activa = 1
+                   AND permanencia.estado_permanencia = 'REINICIO'
+                   AND permanencia.data_consulta >= :startDate
+                   AND permanencia.data_consulta < DATE_ADD(:endDate, INTERVAL 1 DAY), 'REINICIO_TARV', NULL),
+                IF(inicio_real.coorte_activa = 1
+                   AND gravida_real.data_gravida IS NOT NULL
+                   AND gravida_real.data_gravida >= :startDate
+                   AND gravida_real.data_gravida < DATE_ADD(:endDate, INTERVAL 1 DAY), 'GRAVIDA', NULL),
+                IF(inicio_real.coorte_activa = 1
+                   AND cv_ultima.concept_id = 856
+                   AND cv_penultima.concept_id = 856
+                   AND cv_ultima.value_numeric > 1000
+                   AND cv_penultima.value_numeric > 1000
+                   AND DATEDIFF(e_cv_ultima.encounter_datetime, e_cv_penultima.encounter_datetime) >= 90
+                   AND NOT EXISTS (
+                       SELECT 1
+                       FROM encounter e
+                       INNER JOIN obs o ON o.encounter_id = e.encounter_id
+                       WHERE e.patient_id = inicio_real.patient_id
+                         AND e.location_id = :location
+                         AND e.encounter_type IN (6, 9)
+                         AND e.voided = 0 AND o.voided = 0
+                         AND o.concept_id IN (23951, 23952)
+                         AND o.value_coded IN (664, 703)
+                         AND e.encounter_datetime >= DATE_SUB(:endDate, INTERVAL 6 MONTH)
+                         AND e.encounter_datetime < DATE_ADD(:endDate, INTERVAL 1 DAY)
+                   ), 'FALENCIA_TERAPEUTICA', NULL),
+                IF(inicio_real.coorte_activa = 1
+                   AND marcado_tb.tratamento_tb = 'INICIO'
+                   AND marcado_tb.data_marcado_tb >= :startDate
+                   AND marcado_tb.data_marcado_tb < DATE_ADD(:endDate, INTERVAL 1 DAY), 'INICIO_TB', NULL)
+            ) AS criterio_inclusao,
 
-            DATE_FORMAT(inicio_real.data_inicio,'%d/%m/%Y') AS data_inicio,
+            DATE_FORMAT(inicio_real.data_inicio_tarv, '%d/%m/%Y') AS data_inicio,
+            DATE_FORMAT(inicio_real.data_inscricao, '%d/%m/%Y') AS data_inscricao,
+            CASE
+                WHEN inicio_real.transferido = 1 THEN 'Transferido de'
+                WHEN inicio_real.data_inscricao IS NOT NULL THEN 'Inscrito nesta US'
+            END AS `Proveniência`,
+            DATE_FORMAT(inicio_real.data_chegada_us, '%d/%m/%Y') AS data_chegada_us,
             weight.peso AS peso,
-            cd4_last.cd4_result AS cd4,
-            DATE_FORMAT(cd4_last.data_cd4, '%d/%m/%Y') AS data_cd4,
-             cd4_last.cd4_tipo AS tipo_cd4,
-                DATE_FORMAT(falencia_cv.data_ult_cv, '%d/%m/%Y') AS data_ult_cv,
-            falencia_cv.ult_cv as  ult_cv,
-            falencia_cv.penul_cv as penult_cv,
-             DATE_FORMAT(ult_ped_cv.data_pedido_cv,'%d/%m/%Y') AS data_pedido_cv,
-             DATE_FORMAT(falencia_cv.data_penul_cv, '%d/%m/%Y')  AS data_penult_cv,
+            CASE cd4_obs.concept_id
+                WHEN 1695 THEN CAST(cd4_obs.value_numeric AS CHAR)
+                WHEN 5497 THEN CAST(cd4_obs.value_numeric AS CHAR)
+                WHEN 730 THEN CONCAT(cd4_obs.value_numeric, '%')
+                WHEN 165515 THEN IF(cd4_obs.value_coded = 165513, '<= 200', '> 200')
+            END AS cd4,
+            DATE_FORMAT(e_cd4_obs.encounter_datetime, '%d/%m/%Y') AS data_cd4,
+            CASE cd4_obs.concept_id
+                WHEN 1695 THEN 'NUMERICO'
+                WHEN 5497 THEN 'NUMERICO'
+                WHEN 730 THEN 'PERCENTUAL'
+                WHEN 165515 THEN 'QUALITATIVO'
+            END AS tipo_cd4,
+            DATE_FORMAT(e_cv_ultima.encounter_datetime, '%d/%m/%Y') AS data_ult_cv,
+            IF(cv_ultima.concept_id = 856, cv_ultima.value_numeric, NULL) AS ult_cv,
+            IF(cv_penultima.concept_id = 856, cv_penultima.value_numeric, NULL) AS penult_cv,
+            DATE_FORMAT(ult_ped_cv.data_pedido_cv, '%d/%m/%Y') AS data_pedido_cv,
+            DATE_FORMAT(e_cv_penultima.encounter_datetime, '%d/%m/%Y') AS data_penult_cv,
+            IF(cv_ultima.concept_id = 1305, cv_ultima.value_coded, NULL) AS ult_cv_qualitativa,
+            IF(cv_penultima.concept_id = 1305, cv_penultima.value_coded, NULL) AS penult_cv_qualitativa,
+            IF(e_cv_ultima.encounter_datetime >= :startDate
+               AND e_cv_ultima.encounter_datetime < DATE_ADD(:endDate, INTERVAL 1 DAY), 1, 0) AS ult_cv_no_periodo,
             keypop.populacaochave,
              permanencia.estado_permanencia,
 			DATE_FORMAT(permanencia.data_consulta, '%d/%m/%Y') AS data_reinicio,
@@ -114,8 +188,22 @@ FROM
 			pad3.address1 AS 'PontoReferencia'
 
 
-	FROM (select patient_id, data_inicio
-          from (select inicio_fila_seg_prox.*,
+	FROM (select base_inicio.patient_id,
+                 max(base_inicio.data_inicio) data_inicio,
+                 max(base_inicio.coorte_activa) coorte_activa,
+                 min(base_inicio.data_inscricao) data_inscricao,
+                 min(base_inicio.data_inicio_tarv) data_inicio_tarv,
+                 max(base_inicio.transferido) transferido,
+                 max(base_inicio.data_chegada_us) data_chegada_us
+          from (
+              select patient_id,
+                     data_inicio,
+                     1 AS coorte_activa,
+                     NULL AS data_inscricao,
+                     NULL AS data_inicio_tarv,
+                     0 AS transferido,
+                     NULL AS data_chegada_us
+              from (select inicio_fila_seg_prox.*,
                        -- GREATEST(COALESCE(data_fila, data_seguimento), COALESCE(data_seguimento, data_fila))    data_usar_c,
                            data_fila    data_usar_c,
                        /* GREATEST(COALESCE(data_proximo_lev, data_proximo_seguimento, data_recepcao_levantou30),
@@ -450,6 +538,181 @@ FROM
                 group by patient_id) coorte12meses_final
           where (data_estado is null or (data_estado is not null and data_usar_c > data_estado))
             and date_add(data_usar, interval 28 day) >= :endDate
+
+              UNION ALL
+
+              SELECT origem.patient_id,
+                     NULL AS data_inicio,
+                     0 AS coorte_activa,
+                     IF(MAX(origem.transferido) = 1, NULL, MIN(origem.data_inscricao)) AS data_inscricao,
+                     NULL AS data_inicio_tarv,
+                     MAX(origem.transferido) AS transferido,
+                     COALESCE(MAX(origem.chegada_programa), MAX(origem.chegada_fr)) AS data_chegada_us
+              FROM (
+                  SELECT pg.patient_id, pg.date_enrolled AS data_inscricao,
+                         0 AS transferido, NULL AS chegada_programa, NULL AS chegada_fr
+                  FROM patient_program pg
+                  WHERE pg.voided = 0 AND pg.program_id = 1 AND pg.location_id = :location
+                    AND pg.date_enrolled < DATE_ADD(:endDate, INTERVAL 1 DAY)
+
+                  UNION ALL
+
+                  SELECT pg.patient_id,
+                         IF(ps.state = 1 AND pg.date_enrolled IS NULL, ps.start_date, NULL),
+                         IF(ps.state IN (28, 29), 1, 0),
+                         IF(ps.state IN (28, 29), ps.start_date, NULL),
+                         NULL
+                  FROM patient_program pg
+                  INNER JOIN patient_state ps ON ps.patient_program_id = pg.patient_program_id
+                  WHERE pg.voided = 0 AND ps.voided = 0 AND pg.location_id = :location
+                    AND ((pg.program_id = 1 AND ps.state IN (1, 28))
+                         OR (pg.program_id = 2 AND ps.state = 29))
+                    AND COALESCE(ps.start_date, pg.date_enrolled, ps.date_created)
+                        < DATE_ADD(:endDate, INTERVAL 1 DAY)
+
+                  UNION ALL
+
+                  /* A data de abertura da FR aproxima a chegada quando houver transferencia. */
+                  SELECT e.patient_id,
+                         IF(t.obs_id IS NULL, d.value_datetime, NULL),
+                         IF(t.obs_id IS NULL, 0, 1),
+                         NULL,
+                         IF(t.obs_id IS NOT NULL, d.value_datetime, NULL)
+                  FROM encounter e
+                  LEFT JOIN obs t ON t.encounter_id = e.encounter_id
+                      AND t.voided = 0 AND t.concept_id = 1369 AND t.value_coded = 1065
+                  LEFT JOIN obs d ON d.encounter_id = e.encounter_id
+                      AND d.voided = 0 AND d.concept_id = 23891
+                      AND d.value_datetime < DATE_ADD(:endDate, INTERVAL 1 DAY)
+                  WHERE e.voided = 0 AND e.encounter_type = 53 AND e.location_id = :location
+                    AND e.encounter_datetime < DATE_ADD(:endDate, INTERVAL 1 DAY)
+                    AND (t.obs_id IS NOT NULL OR d.obs_id IS NOT NULL)
+              ) origem
+              INNER JOIN patient p ON p.patient_id = origem.patient_id AND p.voided = 0
+              INNER JOIN person pe ON pe.person_id = origem.patient_id AND pe.voided = 0
+              GROUP BY origem.patient_id
+
+              UNION ALL
+
+              SELECT evidencias_inicio.patient_id,
+                     NULL AS data_inicio,
+                     0 AS coorte_activa,
+                     NULL AS data_inscricao,
+                     MIN(evidencias_inicio.data_inicio_tarv) AS data_inicio_tarv,
+                     0 AS transferido,
+                     NULL AS data_chegada_us
+              FROM (
+                  /* Gestao de TARV = iniciar. */
+                  SELECT e.patient_id,
+                         MIN(e.encounter_datetime) AS data_inicio_tarv
+                  FROM patient p
+                  INNER JOIN person pe
+                          ON pe.person_id = p.patient_id
+                         AND pe.voided = 0
+                  INNER JOIN encounter e
+                          ON e.patient_id = p.patient_id
+                         AND e.voided = 0
+                  INNER JOIN obs o
+                          ON o.encounter_id = e.encounter_id
+                         AND o.voided = 0
+                  WHERE p.voided = 0
+                    AND e.encounter_type IN (6, 9, 18)
+                    AND o.concept_id = 1255
+                    AND o.value_coded = 1256
+                    AND e.location_id = :location
+                    AND e.encounter_datetime < DATE_ADD(:endDate, INTERVAL 1 DAY)
+                  GROUP BY e.patient_id
+
+                  UNION ALL
+
+                  /* Data de inicio TARV registada em observacao. */
+                  SELECT e.patient_id,
+                         MIN(o.value_datetime) AS data_inicio_tarv
+                  FROM patient p
+                  INNER JOIN person pe
+                          ON pe.person_id = p.patient_id
+                         AND pe.voided = 0
+                  INNER JOIN encounter e
+                          ON e.patient_id = p.patient_id
+                         AND e.voided = 0
+                  INNER JOIN obs o
+                          ON o.encounter_id = e.encounter_id
+                         AND o.voided = 0
+                  WHERE p.voided = 0
+                    AND e.encounter_type IN (6, 9, 18, 53)
+                    AND o.concept_id = 1190
+                    AND o.value_datetime IS NOT NULL
+                    AND e.location_id = :location
+                    AND o.value_datetime < DATE_ADD(:endDate, INTERVAL 1 DAY)
+                  GROUP BY e.patient_id
+
+                  UNION ALL
+
+                  /* Inscricao no programa TARV-TRATAMENTO. */
+                  SELECT pg.patient_id,
+                         MIN(pg.date_enrolled) AS data_inicio_tarv
+                  FROM patient p
+                  INNER JOIN person pe
+                          ON pe.person_id = p.patient_id
+                         AND pe.voided = 0
+                  INNER JOIN patient_program pg
+                          ON pg.patient_id = p.patient_id
+                         AND pg.voided = 0
+                  WHERE p.voided = 0
+                    AND pg.program_id = 2
+                    AND pg.location_id = :location
+                    AND pg.date_enrolled < DATE_ADD(:endDate, INTERVAL 1 DAY)
+                  GROUP BY pg.patient_id
+
+                  UNION ALL
+
+                  /* Primeiro levantamento na farmacia. */
+                  SELECT e.patient_id,
+                         MIN(e.encounter_datetime) AS data_inicio_tarv
+                  FROM patient p
+                  INNER JOIN person pe
+                          ON pe.person_id = p.patient_id
+                         AND pe.voided = 0
+                  INNER JOIN encounter e
+                          ON e.patient_id = p.patient_id
+                         AND e.voided = 0
+                  WHERE p.voided = 0
+                    AND e.encounter_type = 18
+                    AND e.location_id = :location
+                    AND e.encounter_datetime < DATE_ADD(:endDate, INTERVAL 1 DAY)
+                  GROUP BY e.patient_id
+
+                  UNION ALL
+
+                  /* Primeiro levantamento registado no master card. */
+                  SELECT e.patient_id,
+                         MIN(o.value_datetime) AS data_inicio_tarv
+                  FROM patient p
+                  INNER JOIN person pe
+                          ON pe.person_id = p.patient_id
+                         AND pe.voided = 0
+                  INNER JOIN encounter e
+                          ON e.patient_id = p.patient_id
+                         AND e.voided = 0
+                  INNER JOIN obs o
+                          ON o.encounter_id = e.encounter_id
+                         AND o.voided = 0
+                  WHERE p.voided = 0
+                    AND e.encounter_type = 52
+                    AND o.concept_id = 23866
+                    AND o.value_datetime IS NOT NULL
+                    AND e.location_id = :location
+                    AND o.value_datetime < DATE_ADD(:endDate, INTERVAL 1 DAY)
+                  GROUP BY e.patient_id
+              ) evidencias_inicio
+              GROUP BY evidencias_inicio.patient_id
+          ) base_inicio
+          group by base_inicio.patient_id
+          having coorte_activa = 1
+              OR (data_inscricao >= :startDate
+                  AND data_inscricao < DATE_ADD(:endDate, INTERVAL 1 DAY))
+              OR (data_inicio_tarv >= :startDate
+                  AND data_inicio_tarv < DATE_ADD(:endDate, INTERVAL 1 DAY))
 )inicio_real
 		INNER JOIN person p ON p.person_id=inicio_real.patient_id
 
@@ -1032,84 +1295,37 @@ from (
             AND o.concept_id = 6273
     GROUP BY patient_id) permanencia ON permanencia.patient_id = inicio_real.patient_id
 
-      /* Start *******************************        Falencia CV           ***************************/
-LEFT JOIN (
-    SELECT
-        x.patient_id,
-        MAX(CASE WHEN x.rn = 1 THEN x.data_cv END) AS data_ult_cv,
-        MAX(CASE WHEN x.rn = 1 THEN x.valor_numerico END) AS ult_cv,
-        MAX(CASE WHEN x.rn = 1 THEN x.tipo_resultado END) AS tipo_ult_cv,
-        MAX(CASE WHEN x.rn = 1 THEN x.cv_elevada END) AS ult_cv_elevada,
-
-        MAX(CASE WHEN x.rn = 2 THEN x.data_cv END) AS data_penul_cv,
-        MAX(CASE WHEN x.rn = 2 THEN x.valor_numerico END) AS penul_cv,
-        MAX(CASE WHEN x.rn = 2 THEN x.tipo_resultado END) AS tipo_penul_cv,
-        MAX(CASE WHEN x.rn = 2 THEN x.cv_elevada END) AS penul_cv_elevada
-    FROM (
-        SELECT
-            d.*,
-            @rn_cv := IF(@prev_patient_cv = d.patient_id, @rn_cv + 1, 1) AS rn,
-            @prev_patient_cv := d.patient_id AS seq_patient
-        FROM (
-            /* CV NUMERICA */
-            SELECT
-                e.patient_id,
-                e.encounter_datetime AS data_cv,
-                'NUMERICA' AS tipo_resultado,
-                MAX(o.value_numeric) AS valor_numerico,
-                NULL AS valor_qualitativo,
-                CASE
-                    WHEN MAX(o.value_numeric) > 1000 THEN 1
-                    ELSE 0
-                END AS cv_elevada
-            FROM encounter e
-            INNER JOIN obs o ON o.encounter_id = e.encounter_id
-            WHERE e.encounter_type IN (6,9,13,51,53)
-              AND e.voided = 0
-              AND o.voided = 0
-              AND e.location_id = :location
-              AND e.encounter_datetime <= :endDate
-              AND o.concept_id = 856
-              AND o.value_numeric IS NOT NULL
-            GROUP BY e.patient_id, e.encounter_datetime
-
-            UNION ALL
-
-            /* CV QUALITATIVA */
-            SELECT
-                e.patient_id,
-                e.encounter_datetime AS data_cv,
-                'QUALITATIVA' AS tipo_resultado,
-                NULL AS valor_numerico,
-                MAX(o.value_coded) AS valor_qualitativo,
-                0 AS cv_elevada
-            FROM encounter e
-            INNER JOIN obs o ON o.encounter_id = e.encounter_id
-            WHERE e.encounter_type IN (6,9,13,51,53)
-              AND e.voided = 0
-              AND o.voided = 0
-              AND e.location_id = :location
-              AND e.encounter_datetime <= :endDate
-              AND o.concept_id = 1305
-              AND o.value_coded IS NOT NULL
-            GROUP BY e.patient_id, e.encounter_datetime
-
-            ORDER BY patient_id, data_cv DESC
-        ) d
-        CROSS JOIN (SELECT @prev_patient_cv := NULL, @rn_cv := 0) vars_cv
-    ) x
-    GROUP BY x.patient_id
-    HAVING
-        MAX(CASE WHEN x.rn = 2 THEN x.data_cv END) IS NOT NULL
-        AND MAX(CASE WHEN x.rn = 1 THEN x.cv_elevada END) = 1
-        AND MAX(CASE WHEN x.rn = 2 THEN x.cv_elevada END) = 1
-        AND MAX(CASE WHEN x.rn = 1 THEN x.tipo_resultado END) = 'NUMERICA'
-        AND MAX(CASE WHEN x.rn = 2 THEN x.tipo_resultado END) = 'NUMERICA'
-        AND DATEDIFF(
-            MAX(CASE WHEN x.rn = 1 THEN x.data_cv END),
-            MAX(CASE WHEN x.rn = 2 THEN x.data_cv END)
-        ) >= 90
-) falencia_cv ON falencia_cv.patient_id = inicio_real.patient_id
+/* A penultima CV deve vir de um dia anterior ao da ultima. */
+LEFT JOIN obs cv_ultima ON cv_ultima.obs_id = (
+    SELECT o.obs_id
+    FROM encounter e
+    INNER JOIN obs o ON o.encounter_id = e.encounter_id
+    WHERE e.patient_id = inicio_real.patient_id
+      AND e.location_id = :location
+      AND e.encounter_type IN (6, 9)
+      AND e.voided = 0 AND o.voided = 0
+      AND e.encounter_datetime < DATE_ADD(:endDate, INTERVAL 1 DAY)
+      AND ((o.concept_id = 856 AND o.value_numeric IS NOT NULL)
+           OR (o.concept_id = 1305 AND o.value_coded IS NOT NULL))
+    ORDER BY e.encounter_datetime DESC, (o.concept_id = 856) DESC, o.value_numeric DESC, o.obs_id DESC
+    LIMIT 1
+)
+LEFT JOIN encounter e_cv_ultima ON e_cv_ultima.encounter_id = cv_ultima.encounter_id
+LEFT JOIN obs cv_penultima ON cv_penultima.obs_id = (
+    SELECT o.obs_id
+    FROM encounter e
+    INNER JOIN obs o ON o.encounter_id = e.encounter_id
+    WHERE e.patient_id = inicio_real.patient_id
+      AND e.location_id = :location
+      AND e.encounter_type IN (6, 9)
+      AND e.voided = 0 AND o.voided = 0
+      AND e.encounter_datetime < DATE(e_cv_ultima.encounter_datetime)
+      AND ((o.concept_id = 856 AND o.value_numeric IS NOT NULL)
+           OR (o.concept_id = 1305 AND o.value_coded IS NOT NULL))
+    ORDER BY e.encounter_datetime DESC, (o.concept_id = 856) DESC, o.value_numeric DESC, o.obs_id DESC
+    LIMIT 1
+)
+LEFT JOIN encounter e_cv_penultima ON e_cv_penultima.encounter_id = cv_penultima.encounter_id
 
         /** ************************** LinhaTerapeutica concept_id = 21151  * ********************************************** **/
         LEFT JOIN
@@ -1134,73 +1350,25 @@ SELECT 	e.patient_id,
 		) linha_terapeutica ON linha_terapeutica.patient_id=inicio_real.patient_id
 
 
-           /****************** ÚLTIMO CD4 (NUMÉRICO / % / QUALITATIVO) *****************************/
-LEFT JOIN (
-    SELECT z.patient_id,
-           z.data_cd4,
-           z.cd4_result,
-           z.cd4_tipo
-    FROM (
-        SELECT d.*,
-               @rn := IF(@p = d.patient_id, @rn + 1, 1) rn,
-               @p := d.patient_id
-        FROM (
-            /* CD4 NUMÉRICO */
-            SELECT e.patient_id,
-                   e.encounter_datetime AS data_cd4,
-                   CAST(o.value_numeric AS CHAR) AS cd4_result,
-                   'NUMERICO' AS cd4_tipo
-            FROM encounter e
-            INNER JOIN obs o ON o.encounter_id = e.encounter_id
-            WHERE e.voided = 0
-              AND o.voided = 0
-              AND e.location_id = :location
-              AND e.encounter_type IN (6,9,13,53)
-              AND o.concept_id = 1695
-              AND o.value_numeric IS NOT NULL
-
-            UNION ALL
-
-            /* CD4 PERCENTUAL */
-            SELECT e.patient_id,
-                   e.encounter_datetime AS data_cd4,
-                   CONCAT(CAST(o.value_numeric AS CHAR), '%') AS cd4_result,
-                   'PERCENTUAL' AS cd4_tipo
-            FROM encounter e
-            INNER JOIN obs o ON o.encounter_id = e.encounter_id
-            WHERE e.voided = 0
-              AND o.voided = 0
-              AND e.location_id = :location
-              AND e.encounter_type IN (6,9,13,53)
-              AND o.concept_id = 730
-              AND o.value_numeric IS NOT NULL
-
-            UNION ALL
-
-            /* CD4 QUALITATIVO */
-            SELECT e.patient_id,
-                   e.encounter_datetime AS data_cd4,
-                   CASE o.value_coded
-                        WHEN 165513 THEN '<= 200'
-                        WHEN 1254   THEN '> 200'
-                        ELSE ''
-                   END AS cd4_result,
-                   'QUALITATIVO' AS cd4_tipo
-            FROM encounter e
-            INNER JOIN obs o ON o.encounter_id = e.encounter_id
-            WHERE e.voided = 0
-              AND o.voided = 0
-              AND e.location_id = :location
-              AND e.encounter_type IN (6,9,13,51)
-              AND o.concept_id = 165515
-              AND o.value_coded IS NOT NULL
-
-        ) d
-        CROSS JOIN (SELECT @p := NULL, @rn := 0) vars
-        ORDER BY d.patient_id, d.data_cd4 DESC
-    ) z
-    WHERE z.rn = 1
-) cd4_last ON cd4_last.patient_id = inicio_real.patient_id
+/* Ultimo CD4 da Ficha Clinica, Ficha de Laboratorio, e-Lab ou Ficha DAH. */
+LEFT JOIN obs cd4_obs ON cd4_obs.obs_id = (
+    SELECT o.obs_id
+    FROM encounter e
+    INNER JOIN obs o ON o.encounter_id = e.encounter_id
+    WHERE e.patient_id = inicio_real.patient_id
+      AND e.location_id = :location
+      AND e.encounter_type IN (6, 9, 13, 51, 90)
+      AND e.voided = 0 AND o.voided = 0
+      AND e.encounter_datetime < DATE_ADD(:endDate, INTERVAL 1 DAY)
+      AND ((o.concept_id IN (1695, 730) AND o.value_numeric IS NOT NULL)
+           OR (e.encounter_type = 13 AND o.concept_id = 5497 AND o.value_numeric IS NOT NULL)
+           OR (o.concept_id = 165515 AND o.value_coded IN (165513, 1254)))
+    ORDER BY e.encounter_datetime DESC,
+             CASE o.concept_id WHEN 730 THEN 2 WHEN 165515 THEN 3 ELSE 1 END,
+             o.obs_id DESC
+    LIMIT 1
+)
+LEFT JOIN encounter e_cd4_obs ON e_cd4_obs.encounter_id = cd4_obs.encounter_id
        	/**  ******************************************  Levantamento de ARV Master Card  **** ************************************ **/
             LEFT JOIN (
 	SELECT ult_lev_master_card.patient_id,o.value_datetime AS data_ult_lev_master_card
@@ -1638,23 +1806,6 @@ SELECT 	e.patient_id,
 					e.encounter_type =35 AND e.location_id=:location
                     ) conset ON conset.patient_id = inicio_real.patient_id
 
-	WHERE
-
-        inicio_real.data_inicio BETWEEN :startDate AND :endDate -- Inícios TARV
-        OR   ( permanencia.estado_permanencia = 'REINICIO'  and  permanencia.data_consulta BETWEEN :startDate AND :endDate) -- Reinícios TARV
-        OR  (gravida_real.data_gravida IS NOT NULL and data_gravida BETWEEN :startDate AND :endDate )-- Gravidas Inscritas
-        OR (
-            falencia_cv.ult_cv_elevada = 1
-            AND falencia_cv.penul_cv_elevada = 1
-            AND falencia_cv.data_ult_cv IS NOT NULL
-            AND falencia_cv.data_penul_cv IS NOT NULL
-            AND DATEDIFF(falencia_cv.data_ult_cv, falencia_cv.data_penul_cv) >= 90
-        ) -- Falências
-        OR  ( marcado_tb.tratamento_tb   = 'INICIO'   AND data_marcado_tb  BETWEEN :startDate AND :endDate) -- Início tratamento TB
-
-) activos   where  ult_cv != penult_cv or ult_cv is  null
- group by activos.patient_id
-
-
-
-
+) activos
+WHERE activos.criterio_inclusao <> ''
+GROUP BY activos.patient_id
